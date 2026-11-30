@@ -37,6 +37,8 @@ pub const ENV: &str = "FILMCRAFT_FRAME_TIMING";
 pub const TARGET: &str = "filmcraft::frame_timing";
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Bumped every time the log is turned on: a [`PassTimer`] from an earlier session starts over.
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether the log is on.
 pub fn enabled() -> bool {
@@ -48,6 +50,9 @@ pub fn set_enabled(on: bool) {
     let was = ENABLED.swap(on, Ordering::Relaxed);
     filmcraft_codecs::gop::trace::set_enabled(on);
     if was != on {
+        if on {
+            GENERATION.fetch_add(1, Ordering::Relaxed);
+        }
         JOBS.lock().unwrap_or_else(PoisonError::into_inner).clear();
         log::info!(target: TARGET, "frame timing {}", if on { "on" } else { "off" });
     }
@@ -134,8 +139,22 @@ impl Stage {
 pub struct Shown {
     /// The frame due.
     pub frame: i64,
-    /// Its exact picture was on screen (otherwise a nearby frame was held).
+    /// The frame whose picture was on screen: the one due, a nearby one held while it renders, or
+    /// None (no picture yet).
+    pub on_screen: Option<i64>,
+    /// The picture on screen is the exact one due (same frame, size and revision).
     pub exact: bool,
+}
+
+impl Shown {
+    /// `f=12 exact`, `f=12 held=11`, `f=12 none`.
+    pub fn text(&self) -> String {
+        match (self.exact, self.on_screen) {
+            (true, _) => format!("f={} exact", self.frame),
+            (false, Some(s)) => format!("f={} held={s}", self.frame),
+            (false, None) => format!("f={} none", self.frame),
+        }
+    }
 }
 
 /// The timings of the current UI pass and the summary window (owned by the app, UI thread only).
@@ -154,6 +173,8 @@ pub struct PassTimer {
     last_playhead: Option<i64>,
     passes: u64,
     window: Window,
+    /// The [`GENERATION`] this timer measures for.
+    generation: u64,
 }
 
 /// Samples of the passes and jobs since the last summary.
@@ -184,6 +205,8 @@ pub struct JobSample {
     pub source: Duration,
     pub prepare: Duration,
     pub gop: filmcraft_codecs::gop::trace::RequestTrace,
+    /// When the job finished: a summary takes only the jobs of its own interval.
+    pub finished: Instant,
 }
 
 impl JobSample {
@@ -216,17 +239,38 @@ impl JobSample {
     }
 }
 
-/// Jobs finished since the last summary (bounded: a stalled UI thread can't make it grow).
-static JOBS: Mutex<Vec<JobSample>> = Mutex::new(Vec::new());
+/// Jobs finished since the last summary, newest last (bounded: a stalled UI thread can't make it
+/// grow; when full, the oldest goes).
+static JOBS: Mutex<std::collections::VecDeque<JobSample>> = Mutex::new(std::collections::VecDeque::new());
 const MAX_JOBS: usize = 4096;
 
 /// Log a finished frame job and keep it for the next summary (called on workers while enabled).
 pub fn record_job(j: JobSample) {
     log::info!(target: TARGET, "{}", j.line());
     let mut jobs = JOBS.lock().unwrap_or_else(PoisonError::into_inner);
-    if jobs.len() < MAX_JOBS {
-        jobs.push(j);
+    if jobs.len() >= MAX_JOBS {
+        jobs.pop_front();
     }
+    jobs.push_back(j);
+}
+
+/// The kept jobs that finished in `[since, until)` (an open end where None). Earlier ones are
+/// dropped; later ones stay for the next interval.
+fn take_jobs_between(since: Option<Instant>, until: Option<Instant>) -> Vec<JobSample> {
+    let mut jobs = JOBS.lock().unwrap_or_else(PoisonError::into_inner);
+    let all = std::mem::take(&mut *jobs);
+    let mut taken = Vec::new();
+    for j in all {
+        if since.is_some_and(|s| j.finished < s) {
+            continue;
+        }
+        if until.is_some_and(|u| j.finished >= u) {
+            jobs.push_back(j);
+        } else {
+            taken.push(j);
+        }
+    }
+    taken
 }
 
 /// p50 / p95 / max of `v` (sorted in place), or zeros.
@@ -250,6 +294,11 @@ impl PassTimer {
     pub fn begin_logic(&mut self) {
         if !enabled() {
             return;
+        }
+        let generation = GENERATION.load(Ordering::Relaxed);
+        if self.generation != generation {
+            // timing was (re)started: nothing measured before applies (gap, dt, the window)
+            *self = PassTimer { generation, ..Default::default() };
         }
         self.stages = Default::default();
         self.upload_bytes = 0;
@@ -329,15 +378,17 @@ impl PassTimer {
         self.prev_began = Some(began);
         self.prev_end = Some(now);
         if mode.is_empty() {
-            // idle: no line, and the window restarts with the next active pass
+            // idle: no line, and the window restarts with the next active pass; jobs finished
+            // while idle (thumbnails) are not part of it
             self.window = Window::default();
+            drop(take_jobs_between(None, None));
             return;
         }
         self.passes += 1;
         let total = now.saturating_duration_since(began);
         let mut line = format!("pass #{} {mode}", self.passes);
         if let Some(s) = self.shown {
-            line += &format!(" f={} {}", s.frame, if s.exact { "exact" } else { "held" });
+            line += &format!(" {}", s.text());
         }
         for stage in Stage::ALL {
             let d = self.stages[stage.index()];
@@ -355,12 +406,15 @@ impl PassTimer {
             line += &format!(" causes=[{}]", self.causes.join(" "));
         }
         log::info!(target: TARGET, "{line}");
-        self.add_to_window(now, total, interval, meter, mode);
+        self.add_to_window(began, now, total, interval, meter, mode);
     }
 
-    fn add_to_window(&mut self, now: Instant, total: Duration, interval: Option<Duration>, meter: (u64, u64), mode: &str) {
+    /// Add a pass that ran from `began` to `now`. A window opens at the start of its first pass
+    /// (jobs finishing during that pass belong to it) and closes at the end of the pass that
+    /// completes a second; the next window opens there.
+    fn add_to_window(&mut self, began: Instant, now: Instant, total: Duration, interval: Option<Duration>, meter: (u64, u64), mode: &str) {
         let w = &mut self.window;
-        let start = *w.started.get_or_insert(now);
+        let start = *w.started.get_or_insert(began);
         if w.stages.is_empty() {
             w.stages = vec![Vec::new(); Stage::ALL.len()];
             w.meter = meter;
@@ -379,15 +433,17 @@ impl PassTimer {
         w.exact += u32::from(self.shown.is_some_and(|s| s.exact));
         let span = now.saturating_duration_since(start);
         if span >= Duration::from_secs(1) {
-            let summary = self.window.summary(span, mode, meter);
+            let summary = self.window.summary(span, now, mode, meter);
             log::info!(target: TARGET, "{summary}");
-            self.window = Window::default();
+            // consecutive windows: the next one starts where this one closed
+            self.window = Window { started: Some(now), ..Window::default() };
         }
     }
 }
 
 impl Window {
-    fn summary(&mut self, span: Duration, mode: &str, meter: (u64, u64)) -> String {
+    /// The summary of this window, which closes at `end` (jobs finishing later are kept for the next).
+    fn summary(&mut self, span: Duration, end: Instant, mode: &str, meter: (u64, u64)) -> String {
         let secs = span.as_secs_f64().max(1e-3);
         let gop = filmcraft_codecs::gop_stats() - self.gop;
         let hw = filmcraft_codecs::hw::hw_stats().frames.saturating_sub(self.hw_frames);
@@ -408,7 +464,7 @@ impl Window {
             }
         }
         s += &format!(" | upload {:.1} MB/s", self.upload_bytes as f64 / 1e6 / secs);
-        let jobs = std::mem::take(&mut *JOBS.lock().unwrap_or_else(PoisonError::into_inner));
+        let jobs = take_jobs_between(self.started, Some(end));
         let (n, cancelled) = (jobs.len(), jobs.iter().filter(|j| j.cancelled).count());
         let col = |f: &dyn Fn(&JobSample) -> Duration| -> String {
             let mut v: Vec<f32> = jobs.iter().map(|j| ms(f(j))).collect();
@@ -487,6 +543,7 @@ mod tests {
             source: Duration::from_millis(12),
             prepare: Duration::from_millis(5),
             gop: filmcraft_codecs::gop::trace::RequestTrace { misses: 1, samples: 2, decode: Duration::from_millis(11), ..Default::default() },
+            finished: Instant::now(),
         };
         assert_eq!(j.plan(), Duration::from_millis(3));
         let line = j.line();
@@ -511,5 +568,53 @@ mod tests {
         t.end_pass(true, 10, (0, 0));
         assert_eq!(t.passes, 0);
         assert!(t.began.is_none());
+    }
+
+    #[test]
+    fn the_pass_line_names_the_frame_on_screen() {
+        assert_eq!(Shown { frame: 12, on_screen: Some(12), exact: true }.text(), "f=12 exact");
+        assert_eq!(Shown { frame: 12, on_screen: Some(11), exact: false }.text(), "f=12 held=11");
+        // the right frame at an older revision or size is held too, not exact
+        assert_eq!(Shown { frame: 12, on_screen: Some(12), exact: false }.text(), "f=12 held=12");
+        assert_eq!(Shown { frame: 12, on_screen: None, exact: false }.text(), "f=12 none");
+    }
+
+    #[test]
+    fn a_summary_takes_only_jobs_from_its_own_interval() {
+        // (JOBS is process-wide; this test owns it only while timing is off, its default)
+        if enabled() {
+            return;
+        }
+        let sample = |finished| JobSample {
+            frame: 1,
+            prio: 0,
+            prefetch: false,
+            cancelled: false,
+            preview: false,
+            wait: Duration::ZERO,
+            total: Duration::ZERO,
+            source: Duration::ZERO,
+            prepare: Duration::ZERO,
+            gop: Default::default(),
+            finished,
+        };
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_millis(5);
+        {
+            let mut jobs = JOBS.lock().unwrap_or_else(PoisonError::into_inner);
+            jobs.clear();
+            jobs.push_back(sample(t0));
+            jobs.push_back(sample(later));
+        }
+        let after = later + Duration::from_millis(5);
+        JOBS.lock().unwrap_or_else(PoisonError::into_inner).push_back(sample(after));
+        let kept = take_jobs_between(Some(later), Some(after));
+        assert_eq!(kept.len(), 1, "only the job inside [since, until) is summarised");
+        assert_eq!(kept.first().map(|j| j.finished), Some(later));
+        // the job after the window's end waits for the next window; the one before it is gone
+        let rest: Vec<Instant> = JOBS.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|j| j.finished).collect();
+        assert_eq!(rest, vec![after]);
+        assert_eq!(take_jobs_between(Some(after), None).len(), 1, "an open end takes the rest");
+        assert!(JOBS.lock().unwrap_or_else(PoisonError::into_inner).is_empty());
     }
 }
